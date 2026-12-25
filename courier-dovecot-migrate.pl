@@ -45,6 +45,7 @@ my $dovecot_uidfile            = 'dovecot-uidlist';
 my $dovecot_uidvalidity_file   = 'dovecot-uidvalidity';
 my $dovecot_subscriptions_file = 'subscriptions';
 my $dovecot_keywords_file      = 'dovecot-keywords';
+my $max_keywords               = 26;
 
 # Globals
 my $do_conversion = 0;
@@ -382,6 +383,37 @@ sub write_dovecot_uidlist {
     $uidlist_write_count++;
 }
 
+# Maildir file names have room for only 26 keywords (a-z). If there are more,
+# keep the ones that are used by the most messages.
+sub limit_keywords {
+    my ( $dir, $keywords, $files ) = @_;    # name => index, file => letters
+
+    return if ( scalar keys %$keywords <= $max_keywords );
+
+    my %count;
+    foreach my $letters ( values %$files ) {
+        $count{$_}++ foreach ( split( "", $letters ) );
+    }
+
+    my @names = sort {
+        ( $count{ chr( 97 + $keywords->{$b} ) } || 0 ) <=> ( $count{ chr( 97 + $keywords->{$a} ) } || 0 )
+          || $keywords->{$a} <=> $keywords->{$b}
+    } keys %$keywords;
+    my @dropped = splice( @names, $max_keywords );
+    print STDERR "$dir: More than $max_keywords keywords, dropping: " . join( " ", @dropped ) . "\n";
+
+    my ( %new_keywords, %new_letter );
+    foreach my $name (@names) {
+        my $idx = scalar keys %new_keywords;
+        $new_keywords{$name} = $idx;
+        $new_letter{ chr( 97 + $keywords->{$name} ) } = chr( 97 + $idx );
+    }
+    foreach my $fname ( keys %$files ) {
+        $files->{$fname} = join( "", sort grep { defined } map { $new_letter{$_} } split( "", $files->{$fname} ) );
+    }
+    %$keywords = %new_keywords;
+}
+
 sub convert_keywords {
     my ( $dir, $owner_uid, $owner_gid ) = @_;
 
@@ -519,6 +551,8 @@ sub convert_keywords {
                 $files{$base_fname} .= chr( 97 + $_ );
             }
         }
+
+        limit_keywords( $dir, \%keywords, \%files );
 
         return if ( !$do_conversion );
 
