@@ -552,6 +552,11 @@ sub convert_keywords {
                 $extra_flags = "";
             }
 
+            # keywords in the file name belong to the replaced dovecot-keywords
+            if ( $flags =~ s/[a-z]//g && !defined $files{$base_fname} ) {
+                $files{$base_fname} = "";
+            }
+
             if ( defined $files{$base_fname} ) {
 
                 # merge old and new flags
