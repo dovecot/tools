@@ -45,6 +45,7 @@ my $dovecot_uidfile            = 'dovecot-uidlist';
 my $dovecot_uidvalidity_file   = 'dovecot-uidvalidity';
 my $dovecot_subscriptions_file = 'subscriptions';
 my $dovecot_keywords_file      = 'dovecot-keywords';
+my $max_keywords               = 26;
 
 # Globals
 my $do_conversion = 0;
@@ -382,10 +383,50 @@ sub write_dovecot_uidlist {
     $uidlist_write_count++;
 }
 
+# Maildir file names have room for only 26 keywords (a-z). If there are more,
+# keep the ones that are used by the most messages.
+sub limit_keywords {
+    my ( $dir, $keywords, $files ) = @_;    # name => index, file => letters
+
+    return if ( scalar keys %$keywords <= $max_keywords );
+
+    my %count;
+    foreach my $letters ( values %$files ) {
+        $count{$_}++ foreach ( split( "", $letters ) );
+    }
+
+    my @names = sort {
+        ( $count{ chr( 97 + $keywords->{$b} ) } || 0 ) <=> ( $count{ chr( 97 + $keywords->{$a} ) } || 0 )
+          || $keywords->{$a} <=> $keywords->{$b}
+    } keys %$keywords;
+    my @dropped = splice( @names, $max_keywords );
+    print STDERR "$dir: More than $max_keywords keywords, dropping: " . join( " ", @dropped ) . "\n";
+
+    my ( %new_keywords, %new_letter );
+    foreach my $name (@names) {
+        my $idx = scalar keys %new_keywords;
+        $new_keywords{$name} = $idx;
+        $new_letter{ chr( 97 + $keywords->{$name} ) } = chr( 97 + $idx );
+    }
+    foreach my $fname ( keys %$files ) {
+        $files->{$fname} = join( "", sort grep { defined } map { $new_letter{$_} } split( "", $files->{$fname} ) );
+    }
+    %$keywords = %new_keywords;
+}
+
 sub convert_keywords {
     my ( $dir, $owner_uid, $owner_gid ) = @_;
 
-    my $courier_mtime = ( stat("$dir/$courier_keywords_file") )[9] || 0;
+    # Changes since :list was last written are in separate files next to it
+    my $courier_mtime = 0;
+    if ( opendir my $kw_dh, "$dir/$courier_keywords_dir" ) {
+        foreach ( readdir($kw_dh) ) {
+            next if ( $_ eq "." || $_ eq ".." );
+            my $mtime = ( stat("$dir/$courier_keywords_dir$_") )[9] || 0;
+            $courier_mtime = $mtime if ( $mtime > $courier_mtime );
+        }
+        closedir $kw_dh;
+    }
     my $dovecot_mtime = ( stat("$dir/$dovecot_keywords_file") )[9] || 0;
 
     # No need to convert if there are no keywords files
@@ -402,7 +443,7 @@ sub convert_keywords {
         my $keyword_dir      = "$dir/courierimapkeywords";
         my $dovecot_keyfname = "$dir/dovecot-keywords";
 
-        if ( !-f "$keyword_dir/:list" ) {
+        if ( !$courier_mtime ) {
 
             # no keywords
             return;
@@ -415,29 +456,33 @@ sub convert_keywords {
 
         my ( %keywords, %files );
         my $f;
-        open( $f, "$keyword_dir/:list" ) || die $!;
 
-        # read keyword names
-        while (<$f>) {
-            chomp $_;
+        # :list doesn't exist if there are only updates so far
+        if ( -f "$keyword_dir/:list" ) {
+            open( $f, "$keyword_dir/:list" ) || die $!;
 
-            last if (/^$/);
-            $keywords{$_} = scalar keys %keywords;
-        }
+            # read keyword names
+            while (<$f>) {
+                chomp $_;
 
-        # read filenames -> keywords mapping
-        while (<$f>) {
-            if (/([^:]+):([\d ]+)$/) {
-                my $fname = $1;
-                foreach ( sort { $a <=> $b } split( " ", $2 ) ) {
-                    $files{$fname} .= chr( 97 + $_ );
+                last if (/^$/);
+                $keywords{$_} = scalar keys %keywords;
+            }
+
+            # read filenames -> keywords mapping
+            while (<$f>) {
+                if (/([^:]+):([\d ]+)$/) {
+                    my $fname = $1;
+                    foreach ( sort { $a <=> $b } split( " ", $2 ) ) {
+                        $files{$fname} .= chr( 97 + $_ );
+                    }
+                }
+                else {
+                    print STDERR "$keyword_dir/:list: Broken entry: $_\n";
                 }
             }
-            else {
-                print STDERR "$keyword_dir/:list: Broken entry: $_\n";
-            }
+            close $f;
         }
-        close $f;
 
         # read updates from the directory
         my %updates;
@@ -451,7 +496,8 @@ sub convert_keywords {
 
             my $fname = $_;
             if (/^\.(\d+)\.(.*)$/) {
-                my ( $num, $base_fname ) = ( $1, $2 );
+                my $num = $1;
+                $fname = $2;
                 if ( !defined $updates{$fname} ) {
                     $updates{$fname} = $num;
                 }
@@ -500,11 +546,13 @@ sub convert_keywords {
             }
             close $f;
 
-            $files{$fname} = "";
+            $files{$base_fname} = "";
             foreach ( sort { $a <=> $b } @kw_list ) {
-                $files{$fname} .= chr( 97 + $_ );
+                $files{$base_fname} .= chr( 97 + $_ );
             }
         }
+
+        limit_keywords( $dir, \%keywords, \%files );
 
         return if ( !$do_conversion );
 
@@ -536,6 +584,11 @@ sub convert_keywords {
                 $base_fname  = $fname;
                 $flags       = "";
                 $extra_flags = "";
+            }
+
+            # keywords in the file name belong to the replaced dovecot-keywords
+            if ( $flags =~ s/[a-z]//g && !defined $files{$base_fname} ) {
+                $files{$base_fname} = "";
             }
 
             if ( defined $files{$base_fname} ) {
